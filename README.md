@@ -7,7 +7,11 @@
 [![GUI](https://img.shields.io/badge/UI-CustomTkinter-10B981?style=for-the-badge)](https://github.com/TomSchimansky/CustomTkinter)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 
-A high-precision Windows desktop trainer, save-database scout, and real-time process memory modifier for **Football Manager 26**. Built around FM26's native `ACTUAL_PLAYER@db` C++ memory layout and Zstandard database stream so you can search any player **using only their name** and modify all 54 attributes, 15 positional ratings, Current Ability (CA), and Potential Ability (PA).
+A high-precision Windows desktop trainer, save-database scout, and real-time process memory modifier for **Football Manager 26**. Built around FM26's native `ACTUAL_PLAYER@db` C++ memory layout and Zstandard database stream so you can search any player **using only their name** and modify all 54 attributes, 15 positional ratings, Current Ability (CA), and Potential Ability (PA). It targets Football Manager 26 on Windows; the built-in star catalog data was extracted from FM26 v26.2.
+
+![FM26 Tactical Scout feature showcase](docs/showcase.png)
+
+*Feature showcase illustration generated from the project's real attribute layout (sample values from the built-in Bruno Fernandes catalog entry) — not a screenshot of the GUI.*
 
 ---
 
@@ -18,11 +22,11 @@ A high-precision Windows desktop trainer, save-database scout, and real-time pro
   - Type **only the player's name** (e.g., `"Cristiano Ronaldo"`, `"Bruno Fernandes"`, `"Bernardo Silva"`, `"Vitinha"`, `"Mbappe"`, `"Odegaard"`, `"Yamal"`). Supports accent-insensitive, multi-word, nickname, and surname queries with local index caching (`<0.15s` reload).
 - **Verified `ACTUAL_PLAYER@db` Memory Engine (`1-100` Internal Scale):**
   - Resolves live `ACTUAL_PLAYER@db` and `ACTUAL_PLAYER_AND_NON_PLAYER@db` C++ objects in `fm.exe` via single-pass `[UID, UID]` header and 54-attribute vector verification.
-  - Properly converts `1-20` display stats to FM26's internal `5-100` (`display * 5`) binary scale (`this + 0x15F`) and writes 16-bit `CA` (`this + 0x264`), `PA` (`this + 0x266`), and `Reputation` (`this + 0x25E`).
+  - Writes `1-20` display stats as internal bytes (`display * 5`, i.e. 5-100; raw attribute bytes themselves span 1-100) (`this + 0x15F`) and writes 16-bit `CA` (`this + 0x264`), `PA` (`this + 0x266`), and `Reputation` (`this + 0x25E`).
   - Automatically keeps inverse traits (`Injury Proneness`, `Dirtiness`, `Eccentricity`) at `1` (`5` internal) during stat boosts.
 - **3-Column Tactical Attribute Matrix GUI:**
   - Authentic Football Manager 3-column layout (**Technical**, **Mental**, **Physical & Hidden**) with color-coded tier badges (`16-20` Emerald, `11-15` Cyan, `6-10` Amber, `1-5` Slate) plus dedicated **Goalkeeping & 15 Positional Roles** editor.
-  - One-click presets: **Super Boost (All 20s + 200 CA/PA)**, **Max CA/PA (200)**, **Peak Physical + No Injury**, **Clinical Finisher**, and **Playmaker Maestro**.
+  - One-click presets: **Super Boost (positive attributes to 20 — goalkeeping attributes only for goalkeepers, inverse traits kept at 1 — + 200 CA/PA)**, **Max CA/PA (200)**, **Peak Physical + No Injury**, **Clinical Finisher**, and **Playmaker Maestro**.
 
 ---
 
@@ -35,7 +39,8 @@ A high-precision Windows desktop trainer, save-database scout, and real-time pro
 | `fm_database.py` | Zstandard `.fm` save stream parser, 3-table Name Dictionary resolver, and accent-insensitive search engine |
 | `fm_core.py` | Win32 `ReadProcessMemory` / `WriteProcessMemory` engine targeting `ACTUAL_PLAYER@db` structs |
 | `fm_schema.py` | Binary offset constants, `1-100` scale conversion helpers, 54-attribute catalog, and `PlayerRecord` model |
-| `fm_catalog.py` | Built-in offline catalog of 66 verified FM26 world stars with genuine UIDs and attribute vectors |
+| `fm_catalog.py` | Built-in offline catalog of 66 FM26 world stars (data extracted from FM26 v26.2) with UIDs and attribute vectors |
+| `fm_scout.py` | Tactical scout exporter (JSON/CSV) and attribute-by-attribute player comparison engine |
 | `fm_modifier.py` | Command-line interface (CLI) for terminal player lookup, telemetry inspection, and preset patching |
 | `build_exe.py` | Automated PyInstaller build script generating standalone `FM26_Stat_Modifier.exe` |
 | `tests/test_fm26_engine.py` | Unit and integration test suite verifying scaling, struct offsets, and name search |
