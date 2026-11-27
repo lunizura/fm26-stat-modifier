@@ -311,6 +311,8 @@ class FMDatabase:
         if progress_cb:
             progress_cb(f"Reading save file {Path(save_path).name}...")
 
+        if Path(save_path).stat().st_size > 1024 * 1024 * 1024:
+            raise ValueError("Save file exceeds 1 GiB cap")
         with open(save_path, "rb") as f:
             raw = f.read()
 
