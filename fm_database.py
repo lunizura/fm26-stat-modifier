@@ -5,9 +5,10 @@ Automatically locates and indexes Football Manager 26 (.fm) save files using Zst
 stream decompression and the 3-table Name Dictionary (FirstName, SecondName, CommonName).
 """
 
+import json
 import os
-import pickle
 import struct
+import tempfile
 import time
 import unicodedata
 from pathlib import Path
@@ -71,7 +72,20 @@ class FMDatabase:
     across all ~46,500 players in an active FM26 save file (with Star Catalog fallback).
     """
 
-    CACHE_VERSION = 2
+    # v3: JSON cache. Earlier versions used a binary object-serialisation
+    # format whose loader executes code embedded in the file, so a planted
+    # cache file at this predictable path meant code execution. Legacy
+    # cache files are deleted unread (see _delete_legacy_caches).
+    CACHE_VERSION = 3
+    MAX_CACHE_BYTES = 128 * 1024 * 1024
+    MAX_CACHED_PLAYERS = 200_000
+    MAX_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
+
+    _CACHE_PLAYER_FIELDS = frozenset({
+        "uid", "display_name", "full_name", "short_name", "birth_year",
+        "ca", "pa", "current_rep", "home_rep", "world_rep",
+        "positions", "raw_attributes", "db_offset",
+    })
 
     def __init__(self) -> None:
         self.players_by_uid: Dict[int, PlayerRecord] = {}
@@ -109,7 +123,157 @@ class FMDatabase:
         cache_dir.mkdir(parents=True, exist_ok=True)
         st = os.stat(save_path)
         safe_name = Path(save_path).stem.replace(" ", "_")
-        return cache_dir / f"{safe_name}_{st.st_size}_{int(st.st_mtime)}_v{self.CACHE_VERSION}.pkl"
+        return cache_dir / f"{safe_name}_{st.st_size}_{int(st.st_mtime)}_v{self.CACHE_VERSION}.json"
+
+    @staticmethod
+    def _delete_legacy_caches(cache_dir: Path) -> None:
+        """Delete pre-v3 binary cache files without ever reading them."""
+        try:
+            legacy = list(cache_dir.glob("*_v*.pkl"))
+        except OSError:
+            return
+        for path in legacy:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _player_to_cache_dict(player: PlayerRecord) -> Dict[str, object]:
+        # Explicit schema: plain JSON data only (tuples become lists).
+        return {
+            "uid": int(player.uid),
+            "display_name": str(player.display_name),
+            "full_name": str(player.full_name),
+            "short_name": str(player.short_name),
+            "birth_year": int(player.birth_year),
+            "ca": int(player.ca),
+            "pa": int(player.pa),
+            "current_rep": int(player.current_rep),
+            "home_rep": int(player.home_rep),
+            "world_rep": int(player.world_rep),
+            "positions": [int(v) for v in player.positions],
+            "raw_attributes": [int(v) for v in player.raw_attributes],
+            "db_offset": int(player.db_offset),
+        }
+
+    @classmethod
+    def _player_from_cache_dict(cls, obj: object) -> PlayerRecord:
+        """Validate one cached record against the explicit schema.
+
+        Raises ValueError on anything unexpected: wrong types (including
+        bools masquerading as ints), missing/extra fields, out-of-range
+        values, or wrong-length position/attribute vectors.
+        """
+        if not isinstance(obj, dict) or set(obj) != cls._CACHE_PLAYER_FIELDS:
+            raise ValueError("cached player has unexpected fields")
+
+        def checked_int(key: str, lo: int, hi: int) -> int:
+            val = obj[key]
+            if isinstance(val, bool) or not isinstance(val, int) or not lo <= val <= hi:
+                raise ValueError(f"cached player field {key!r} out of range")
+            return val
+
+        def checked_name(key: str) -> str:
+            val = obj[key]
+            if not isinstance(val, str) or len(val) > 512:
+                raise ValueError(f"cached player field {key!r} is not a short string")
+            return val
+
+        def checked_vector(key: str, length: int) -> List[int]:
+            val = obj[key]
+            if not isinstance(val, list) or len(val) != length:
+                raise ValueError(f"cached player field {key!r} has wrong length")
+            for item in val:
+                if isinstance(item, bool) or not isinstance(item, int) or not 0 <= item <= 255:
+                    raise ValueError(f"cached player field {key!r} has bad values")
+            return list(val)
+
+        return PlayerRecord(
+            uid=checked_int("uid", 1, 0xFFFFFFFF),
+            display_name=checked_name("display_name"),
+            full_name=checked_name("full_name"),
+            short_name=checked_name("short_name"),
+            birth_year=checked_int("birth_year", 1900, 2100),
+            ca=checked_int("ca", 0, 200),
+            pa=checked_int("pa", 0, 200),
+            current_rep=checked_int("current_rep", 0, 0xFFFF),
+            home_rep=checked_int("home_rep", 0, 0xFFFF),
+            world_rep=checked_int("world_rep", 0, 0xFFFF),
+            positions=checked_vector("positions", 15),
+            raw_attributes=checked_vector("raw_attributes", 54),
+            db_offset=checked_int("db_offset", -1, 0x7FFFFFFF),
+        )
+
+    @classmethod
+    def _write_cache(cls, cache_file: Path, players: List[PlayerRecord]) -> None:
+        payload = {
+            "cache_version": cls.CACHE_VERSION,
+            "players": [cls._player_to_cache_dict(p) for p in players],
+        }
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        # Write to a randomly named temp file in the same directory, then
+        # atomically replace, so a crash mid-write never leaves a
+        # truncated cache and a planted symlink at the cache path is
+        # replaced, not followed.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(cache_file.parent), prefix=cache_file.name + ".", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp_name, cache_file)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    @classmethod
+    def _load_cache(cls, cache_file: Path) -> Optional[List[PlayerRecord]]:
+        """Load and fully validate a JSON cache; None if unusable.
+
+        Size is checked before reading, structure and every record are
+        validated before any of it is trusted, and a corrupt or hostile
+        cache is deleted so the next load re-parses the save instead.
+        """
+        try:
+            if cache_file.stat().st_size > cls.MAX_CACHE_BYTES:
+                raise ValueError("cache file too large")
+            payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or set(payload) != {"cache_version", "players"}:
+                raise ValueError("cache has unexpected structure")
+            if payload["cache_version"] != cls.CACHE_VERSION:
+                raise ValueError("cache version mismatch")
+            raw_players = payload["players"]
+            if not isinstance(raw_players, list) or len(raw_players) > cls.MAX_CACHED_PLAYERS:
+                raise ValueError("cache player count out of range")
+            players = [cls._player_from_cache_dict(obj) for obj in raw_players]
+            if len({p.uid for p in players}) != len(players):
+                raise ValueError("cache contains duplicate uids")
+            return players
+        except Exception:
+            try:
+                cache_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    @staticmethod
+    def _read_capped(reader: object, max_bytes: int) -> bytes:
+        """Read a decompression stream, refusing output over max_bytes."""
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = reader.read(8 * 1024 * 1024)  # type: ignore[attr-defined]
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError("Decompressed save database exceeds size limit.")
+            chunks.append(chunk)
+        return b"".join(chunks)
 
     def load_save_file(
         self,
@@ -126,22 +290,20 @@ class FMDatabase:
 
         t0 = time.time()
         cache_file = self._get_cache_path(save_path)
+        # Migration: remove any pre-v3 binary caches unread.
+        self._delete_legacy_caches(cache_file.parent)
 
         if use_cache and cache_file.is_file():
-            try:
-                if progress_cb:
-                    progress_cb(f"Loading cached player index for {Path(save_path).name}...")
-                with open(cache_file, "rb") as f:
-                    cached_players: List[PlayerRecord] = pickle.load(f)
-                if cached_players and len(cached_players) > 1000:
-                    for p in cached_players:
-                        self.players_by_uid[p.uid] = p
-                    self._rebuild_search_index()
-                    self.loaded_save_path = save_path
-                    self.load_time_sec = time.time() - t0
-                    return len(self.players_by_uid)
-            except Exception:
-                pass
+            if progress_cb:
+                progress_cb(f"Loading cached player index for {Path(save_path).name}...")
+            cached_players = self._load_cache(cache_file)
+            if cached_players and len(cached_players) > 1000:
+                for p in cached_players:
+                    self.players_by_uid[p.uid] = p
+                self._rebuild_search_index()
+                self.loaded_save_path = save_path
+                self.load_time_sec = time.time() - t0
+                return len(self.players_by_uid)
 
         if zstd is None:
             raise RuntimeError("zstandard library is required to parse .fm save files.")
@@ -174,7 +336,7 @@ class FMDatabase:
 
         dctx = zstd.ZstdDecompressor()
         reader = dctx.stream_reader(raw[z_start:z_end], read_across_frames=False)
-        data = reader.read()
+        data = self._read_capped(reader, self.MAX_DECOMPRESSED_BYTES)
         del raw
 
         if progress_cb:
@@ -344,8 +506,7 @@ class FMDatabase:
 
         if use_cache and parsed_list:
             try:
-                with open(cache_file, "wb") as f:
-                    pickle.dump(parsed_list, f, protocol=pickle.HIGHEST_PROTOCOL)
+                self._write_cache(cache_file, parsed_list)
             except Exception:
                 pass
 

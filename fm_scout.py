@@ -11,6 +11,19 @@ from typing import Dict, List, Any
 
 
 
+def _csv_safe_cell(value: Any) -> Any:
+    """Neutralise spreadsheet formula injection in string cells.
+
+    A cell starting with =, +, -, @, tab or carriage return can be
+    interpreted as a formula when the CSV is opened in Excel/Sheets, so
+    prefix it with a single quote (the standard escape). Non-string
+    values (e.g. a legitimately negative number) pass through unchanged.
+    """
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
 def export_player_json(player: Dict[str, Any], filepath: str | Path) -> str:
     """Export single player profile to formatted JSON."""
     out = Path(filepath)
@@ -47,7 +60,7 @@ def export_roster_csv(players: List[Dict[str, Any]], filepath: str | Path) -> st
             for attr_name in fieldnames[7:]:
                 val = attrs.get(attr_name, "")
                 row[attr_name] = val
-            writer.writerow(row)
+            writer.writerow({key: _csv_safe_cell(val) for key, val in row.items()})
 
     return str(out)
 
