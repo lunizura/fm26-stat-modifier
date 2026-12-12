@@ -23,3 +23,7 @@ Thumbs.db
 .cache/
 *.bak
 
+
+# Environment
+.env
+*.env
