@@ -15,6 +15,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    ignore:
+      # zstandard 0.26.0+ requires Python >= 3.11, while this repo targets Python 3.10+
+      - dependency-name: "zstandard"
+        versions: [">= 0.26.0"]
     groups:
       minor-and-patch:
         update-types:
